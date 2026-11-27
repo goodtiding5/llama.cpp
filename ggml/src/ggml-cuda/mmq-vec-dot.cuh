@@ -19,7 +19,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int   * y_qs = (const int   *) y + 4;
     const half2 * y_ds = (const half2 *) y;
 
-// #pragma unroll
+// Unrolling the DP4A body helps narrow tiles (few accumulators, latency-bound) and
+    // costs occupancy on wide ones. Gate on J, the compile-time tile width, instead of
+    // applying it to every instantiation. (legacy-cuda experiment)
+    #pragma unroll (J <= 32 ? 4 : 1)
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR4_0*VDR_Q4_0_Q8_1_MMQ) {
         const int k0 = k00 + k01;
 
@@ -69,7 +72,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int   * y_qs = (const int   *) y + 4;
     const half2 * y_ds = (const half2 *) y;
 
-// #pragma unroll
+// Unrolling the DP4A body helps narrow tiles (few accumulators, latency-bound) and
+    // costs occupancy on wide ones. Gate on J, the compile-time tile width, instead of
+    // applying it to every instantiation. (legacy-cuda experiment)
+    #pragma unroll (J <= 32 ? 4 : 1)
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR4_1*VDR_Q4_1_Q8_1_MMQ) {
         const int k0 = k00 + k01;
 
@@ -119,7 +125,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int   * y_qs = (const int   *) y + 4;
     const float * y_df = (const float *) y;
 
-// #pragma unroll
+// Unrolling the DP4A body helps narrow tiles (few accumulators, latency-bound) and
+    // costs occupancy on wide ones. Gate on J, the compile-time tile width, instead of
+    // applying it to every instantiation. (legacy-cuda experiment)
+    #pragma unroll (J <= 32 ? 4 : 1)
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += VDR_Q8_0_Q8_1_MMQ) {
         const int k0 = k00 + k01;
 
@@ -290,7 +299,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int   * y_qs = (const int   *) y + 4;
     const half2 * y_ds = (const half2 *) y;
 
-// #pragma unroll
+// Unrolling the DP4A body helps narrow tiles (few accumulators, latency-bound) and
+    // costs occupancy on wide ones. Gate on J, the compile-time tile width, instead of
+    // applying it to every instantiation. (legacy-cuda experiment)
+    #pragma unroll (J <= 32 ? 4 : 1)
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += VDR_Q8_0_Q8_1_MMQ) {
         const int k0 = k00 + k01;
 
@@ -451,7 +463,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int   * y_qs = (const int   *) y + 4;
     const float * y_df = (const float *) y;
 
-// #pragma unroll
+// Unrolling the DP4A body helps narrow tiles (few accumulators, latency-bound) and
+    // costs occupancy on wide ones. Gate on J, the compile-time tile width, instead of
+    // applying it to every instantiation. (legacy-cuda experiment)
+    #pragma unroll (J <= 32 ? 4 : 1)
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
         const int k0 = k00 + k01;
 
@@ -880,7 +895,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int   * y_qs = (const int   *) y + 4;
     const float * y_df = (const float *) y;
 
-// #pragma unroll
+// Unrolling the DP4A body helps narrow tiles (few accumulators, latency-bound) and
+    // costs occupancy on wide ones. Gate on J, the compile-time tile width, instead of
+    // applying it to every instantiation. (legacy-cuda experiment)
+    #pragma unroll (J <= 32 ? 4 : 1)
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR3_K*VDR_Q3_K_Q8_1_MMQ) {
         const int k0 = k00 + k01;
 
@@ -915,7 +933,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int   * y_qs = (const int   *) y + 4;
     const half2 * y_ds = (const half2 *) y;
 
-// #pragma unroll
+// Unrolling the DP4A body helps narrow tiles (few accumulators, latency-bound) and
+    // costs occupancy on wide ones. Gate on J, the compile-time tile width, instead of
+    // applying it to every instantiation. (legacy-cuda experiment)
+    #pragma unroll (J <= 32 ? 4 : 1)
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR4_K*VDR_Q4_K_Q8_1_MMQ) {
         const int k0 = k00 + k01;
 
@@ -950,7 +971,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int   * y_qs = (const int   *) y + 4;
     const half2 * y_ds = (const half2 *) y;
 
-// #pragma unroll
+// Unrolling the DP4A body helps narrow tiles (few accumulators, latency-bound) and
+    // costs occupancy on wide ones. Gate on J, the compile-time tile width, instead of
+    // applying it to every instantiation. (legacy-cuda experiment)
+    #pragma unroll (J <= 32 ? 4 : 1)
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR5_K*VDR_Q5_K_Q8_1_MMQ) {
         const int k0 = k00 + k01;
 
@@ -985,7 +1009,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int   * y_qs = (const int   *) y + 4;
     const float * y_df = (const float *) y;
 
-// #pragma unroll
+// Unrolling the DP4A body helps narrow tiles (few accumulators, latency-bound) and
+    // costs occupancy on wide ones. Gate on J, the compile-time tile width, instead of
+    // applying it to every instantiation. (legacy-cuda experiment)
+    #pragma unroll (J <= 32 ? 4 : 1)
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR6_K*VDR_Q6_K_Q8_1_MMQ) {
         const int k0 = k00 + k01;
 
