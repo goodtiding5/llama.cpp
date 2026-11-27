@@ -1,6 +1,15 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 
+// INT8 K.Q for architectures with fast DP4A but no fast FP16 arithmetic (sm_61):
+// K tiles are quantised in-kernel to int8 with one scale per 32 elements, Q is quantised
+// once per block straight from global memory, and the K.Q dot runs on DP4A.
+// The staging replaces the FP32 K tile in KV_tmp (aliasing the same buffer, the V phase is
+// untouched), which also shrinks Q_tmp from FP32 to int8.
+#if !defined(FAST_FP16_AVAILABLE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A
+#define FATTN_TILE_KQ_INT8
+#endif
+
 // nbatch_fa == number of KQ rows to process per iteration
 // nbatch_K == number of K columns to load in parallel for KQ calculation
 
@@ -385,6 +394,78 @@ static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
 #endif // GGML_USE_HIP
 
+#ifdef FATTN_TILE_KQ_INT8
+// Load one [nbatch_fa x nbatch_K] chunk of F16 K and quantise it in-kernel to int8 with one
+// scale per (row, 32 elements, chunk-local alignment). Four lanes cooperate per 32-element
+// block: each reads 4 half2 (16 B) so that consecutive lane groups cover consecutive 32 B
+// sectors, the block amax is a two-step butterfly shuffle within the lane group, every lane
+// quantises and writes its 8 int8 (zeros for out-of-bounds rows and the zero-padded chunk
+// tail, so the dot can rely on well-defined bytes), lane 0 writes the scale.
+template <int nwarps, int nbatch_fa, int nbatch_K, bool oob_check>
+static __device__ __forceinline__ void flash_attn_tile_stage_K_q8(
+        const half2 * const __restrict__ K_h2,
+        int8_t      * const __restrict__ K_q8,
+        const int k_KQ_0,
+        const int k_VKQ_0,
+        const int k_VKQ_sup,
+        const int stride_K2) {
+    constexpr int nb32      = (nbatch_K + 31)/32; // 32-element blocks per chunk row
+    constexpr int stride_Kw = 8*nb32 + 1;         // row stride in 4 B words, odd => bank-conflict free reads
+
+    // 8-element granularity of the staging slices and 16 B loads require multiples of 8:
+    static_assert(nbatch_K % 8 == 0, "bad nbatch_K");
+
+    half * const K_d = (half *) (K_q8 + 4*nbatch_fa*stride_Kw);
+
+    const int tid = threadIdx.y*WARP_SIZE + threadIdx.x;
+
+#pragma unroll
+    for (int g = tid/4; g < nbatch_fa*nb32; g += nwarps*WARP_SIZE/4) {
+        const int i = g / nb32; // KV row within the tile
+        const int b = g % nb32; // 32-element block within the chunk
+        const int j = tid % 4;  // 8-element slice within the block
+
+        float vals[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        if ((!oob_check || i < k_VKQ_sup) && 32*b + 8*j < nbatch_K) {
+            const half2 * src = K_h2 + k_KQ_0/2 + int64_t(k_VKQ_0 + i)*stride_K2 + 16*b + 4*j;
+            __align__(16) half2 tmp_h2[4];
+            ggml_cuda_memcpy_1<sizeof(tmp_h2)>(tmp_h2, src);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const float2 tmp_f = __half22float2(tmp_h2[l]);
+                vals[2*l + 0] = tmp_f.x;
+                vals[2*l + 1] = tmp_f.y;
+            }
+        }
+
+        float amax = fabsf(vals[0]);
+#pragma unroll
+        for (int l = 1; l < 8; ++l) {
+            amax = fmaxf(amax, fabsf(vals[l]));
+        }
+        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 1));
+        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 2));
+
+        const float d = amax / 127.0f;
+
+        int words[2];
+        int8_t * q8 = (int8_t *) words;
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            q8[l] = d != 0.0f ? (int8_t) roundf(vals[l] / d) : (int8_t) 0;
+        }
+
+        *(int *) (K_q8 + i*4*stride_Kw + 32*b + 8*j)     = words[0];
+        *(int *) (K_q8 + i*4*stride_Kw + 32*b + 8*j + 4) = words[1];
+
+        if (j == 0) {
+            K_d[i*nb32 + b] = __float2half(d);
+        }
+    }
+}
+#endif // FATTN_TILE_KQ_INT8
+
 // Function that performs a single iteration in for the KQ matrix multiplication:
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_K>
@@ -405,11 +486,157 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     constexpr int cpw   = ncols > nwarps ? ncols/nwarps : 1; // Q columns per warp
     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
 
+#ifdef FATTN_TILE_KQ_INT8
+    // The INT8 K.Q path pays only when a block has enough query rows to amortise the
+    // in-kernel F16->int8 K staging. Measured crossover on sm_61 (D11/S15): 16 rows per
+    // block for DKQ < 256, while DKQ >= 256 wins at every measured nq. ncols == the
+    // kernel's cols_per_block, so this is decided at compile time and exactly one of the
+    // two K.Q paths is instantiated. The bias-indexed and sparse paths read K/V through a
+    // row indirection table that the staging helper does not follow, so they stay on FP32.
+    constexpr bool use_int8_kq = !bias_indexed && !use_sparse && (DKQ >= 256 || ncols >= 16);
+#else
+    constexpr bool use_int8_kq = false;
+#endif
+
+    if constexpr (use_int8_kq) {
+        // The staging helper only exists where the arch macro does (the host pass has it off).
+#ifdef FATTN_TILE_KQ_INT8
+        static_assert(std::is_same_v<T_K, half2>, "the INT8 K.Q path quantises F16 K in the kernel");
+        if constexpr (nbatch_K > 0) {
+            flash_attn_tile_stage_K_q8<nwarps, nbatch_fa, nbatch_K, oob_check>
+                ((const half2 *) K_h2, (int8_t *) KV_tmp, k_KQ_0, k_VKQ_0, k_VKQ_sup, stride_K2);
+        }
+#endif // FATTN_TILE_KQ_INT8
+    } else {
     constexpr int stride_tile_K = std::is_same_v<T_vec_dot, half2> ? nbatch_K/2 + cpy_ne : nbatch_K + cpy_ne;
     flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_vec_dot>
         (K_h2 + k_KQ_0/2, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
+    }
     __syncthreads();
 
+    if constexpr (use_int8_kq) {
+    // K.Q on DP4A from the staged int8 buffers. K fragments go into registers (one 32-element
+    // block per unrolled step, warp lanes read distinct banks via the odd row stride), Q words
+    // are read warp-uniform from shared. Q scale blocks are aligned to global k (multiples of
+    // 32) while K blocks are chunk-local, so at non-32-aligned chunk starts the word loop is
+    // split at the Q block boundary. Words beyond nbatch_K pair with K zeros and are skipped,
+    // which also keeps every Q read inside the DKQp-padded row.
+    {
+        constexpr int nrows     = nbatch_fa/(np*warp_size);
+        constexpr int DKQp      = (DKQ + 2*warp_size - 1) & ~(2*warp_size - 1); // DKQ padded to multiple of 2*warp_size.
+        constexpr int DKQ32     = DKQp/32;      // Q scale blocks per row.
+        constexpr int nb32      = (nbatch_K + 31)/32; // K scale blocks per chunk row, matches flash_attn_tile_stage_K_q8.
+        constexpr int stride_Kw = 8*nb32 + 1;         // K_q8 row stride in 4 B words.
+
+        int8_t * const Q_q8 = (int8_t *) Q_tmp; // Q_tmp: int8[ncols*DKQp] + half[ncols*DKQ32]
+        half    * const Q_d = (half *) (Q_q8 + ncols*DKQp);
+        int8_t * const K_q8 = (int8_t *) KV_tmp; // KV_tmp: int8[nbatch_fa*4*stride_Kw] + half[nbatch_fa*nb32]
+        half    * const K_d = (half *) (K_q8 + 4*nbatch_fa*stride_Kw);
+
+        static_assert(4*nbatch_fa*stride_Kw + 2*nbatch_fa*nb32 <= 4*nbatch_fa*(nbatch_K + cpy_ne),
+                "staged K does not fit into KV_tmp");
+        // The word-level split of the dot relies on chunk starts being multiples of 4:
+        static_assert(DKQ % 8 == 0, "bad DKQ");
+
+        const int irow0 = (threadIdx.y % np)*warp_size + threadIdx.x;
+
+#pragma unroll
+        for (int b = 0; b < nb32; ++b) {
+            const int w_end = (nbatch_K - 32*b + 3) >> 2; // words of this block with valid K
+            const int w_cnt = w_end < 8 ? w_end : 8;
+
+            if (w_cnt <= 0) {
+                continue;
+            }
+
+            // K fragments for this block into registers:
+            int K_w[nrows*8];
+#pragma unroll
+            for (int ir = 0; ir < nrows; ++ir) {
+                const int i = ir*(np*warp_size) + irow0;
+#pragma unroll
+                for (int w = 0; w < w_cnt; ++w) {
+                    K_w[ir*8 + w] = *(const int *) (K_q8 + i*4*stride_Kw + 32*b + 4*w);
+                }
+            }
+
+            // Q scale block of the first word and the word at which the next Q block starts
+            // (>= w_cnt whenever the chunk is 32-aligned, the production case):
+            const int kq0 = (k_KQ_0 + 32*b) >> 5;
+            const int ws  = (32 - ((k_KQ_0 + 32*b) & 31)) >> 2;
+
+            int sumi[nrows*cpw] = {0};
+
+            if (ws >= w_cnt) {
+#pragma unroll
+                for (int w = 0; w < w_cnt; ++w) {
+#pragma unroll
+                    for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                        const int jc = jc0 + (threadIdx.y / np)*cpw;
+                        const int u = *(const int *) (Q_q8 + jc*DKQp + k_KQ_0 + 32*b + 4*w);
+#pragma unroll
+                        for (int ir = 0; ir < nrows; ++ir) {
+                            sumi[ir*cpw + jc0] = ggml_cuda_dp4a(K_w[ir*8 + w], u, sumi[ir*cpw + jc0]);
+                        }
+                    }
+                }
+
+#pragma unroll
+                for (int ir = 0; ir < nrows; ++ir) {
+                    const int i = ir*(np*warp_size) + irow0;
+                    const float dK = __half2float(K_d[i*nb32 + b]);
+#pragma unroll
+                    for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                        const int jc = jc0 + (threadIdx.y / np)*cpw;
+                        const float dQ = __half2float(Q_d[jc*DKQ32 + kq0]);
+                        KQ_acc[ir*cpw + jc0] += dK*dQ*(float) sumi[ir*cpw + jc0];
+                    }
+                }
+            } else {
+                // Non-32-aligned chunk start (head sizes 80, 96, 112 with these configs):
+                // words [0, ws) pair with Q scale block kq0, the rest with kq0 + 1.
+                const int kq1 = kq0 + 1 < DKQ32 ? kq0 + 1 : DKQ32 - 1;
+                int sumi2[nrows*cpw] = {0};
+
+                for (int w = 0; w < ws; ++w) {
+#pragma unroll
+                    for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                        const int jc = jc0 + (threadIdx.y / np)*cpw;
+                        const int u = *(const int *) (Q_q8 + jc*DKQp + k_KQ_0 + 32*b + 4*w);
+#pragma unroll
+                        for (int ir = 0; ir < nrows; ++ir) {
+                            sumi[ir*cpw + jc0] = ggml_cuda_dp4a(K_w[ir*8 + w], u, sumi[ir*cpw + jc0]);
+                        }
+                    }
+                }
+                for (int w = ws; w < w_cnt; ++w) {
+#pragma unroll
+                    for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                        const int jc = jc0 + (threadIdx.y / np)*cpw;
+                        const int u = *(const int *) (Q_q8 + jc*DKQp + k_KQ_0 + 32*b + 4*w);
+#pragma unroll
+                        for (int ir = 0; ir < nrows; ++ir) {
+                            sumi2[ir*cpw + jc0] = ggml_cuda_dp4a(K_w[ir*8 + w], u, sumi2[ir*cpw + jc0]);
+                        }
+                    }
+                }
+
+#pragma unroll
+                for (int ir = 0; ir < nrows; ++ir) {
+                    const int i = ir*(np*warp_size) + irow0;
+                    const float dK = __half2float(K_d[i*nb32 + b]);
+#pragma unroll
+                    for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                        const int jc = jc0 + (threadIdx.y / np)*cpw;
+                        const float dQ0 = __half2float(Q_d[jc*DKQ32 + kq0]);
+                        const float dQ1 = __half2float(Q_d[jc*DKQ32 + kq1]);
+                        KQ_acc[ir*cpw + jc0] += dK*(dQ0*(float) sumi[ir*cpw + jc0] + dQ1*(float) sumi2[ir*cpw + jc0]);
+                    }
+                }
+            }
+        }
+    }
+    } else {
 #ifdef FAST_FP16_AVAILABLE
     static_assert((nbatch_K/2) % cpy_ne == 0, "bad nbatch_K");
 #pragma unroll
@@ -455,6 +682,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
                 }
             }
         }
+    }
     }
 
     if (k_KQ_0 + nbatch_K < DKQ) {
@@ -818,6 +1046,18 @@ static __global__ void flash_attn_tile(
     constexpr int DKQp = (DKQ + 2*warp_size - 1) & ~(2*warp_size - 1); // DKQ padded to multiple of 2*warp_size.
     constexpr int DVp  = (DV  + 2*warp_size - 1) & ~(2*warp_size - 1); // DV  padded to multiple of 2*warp_size.
 
+#ifdef FATTN_TILE_KQ_INT8
+    // The INT8 K.Q path pays only when a block has enough query rows to amortise the
+    // in-kernel F16->int8 K staging. Measured crossover on sm_61 (D11/S15): 16 rows per
+    // block for DKQ < 256, while DKQ >= 256 wins at every measured nq. ncols == the
+    // kernel's cols_per_block, so this is decided at compile time and exactly one of the
+    // two K.Q paths is instantiated. The bias-indexed and sparse paths read K/V through a
+    // row indirection table that the staging helper does not follow, so they stay on FP32.
+    constexpr bool use_int8_kq = !bias_indexed && !use_sparse && (DKQ >= 256 || ncols >= 16);
+#else
+    constexpr bool use_int8_kq = false;
+#endif
+
     // Q_tmp == SRAM buffer to hold Q data for the entire lifetime of the kernel.
     // KV_tmp == SRAM buffer to hold fragments of K/V data while iterating over ne11.
     //     KV_tmp is padded to avoid memory conflicts for K (cpy_ne) and OOB accesses for V (DVp-DV).
@@ -829,10 +1069,26 @@ static __global__ void flash_attn_tile(
     __shared__ half  KQ[ncols * nbatch_fa];
     __align__(16) half2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
 #else
-    __shared__ float Q_tmp[ncols * DKQ];
-    __shared__ float KV_tmp[nbatch_fa * (nbatch_K + cpy_ne) + DVp-DV];
-    __shared__ float KQ[ncols * nbatch_fa];
+    // Q as int8 with one half scale per 32 elements (row stride DKQp) when the INT8 K.Q
+    // path is instantiated, else FP32. Reused as combine scratch after the main loop
+    // (np > 1), hence the static_assert. Padded to a 16 B multiple so the shared arrays
+    // after it stay aligned (flash_attn_load_tile writes 16 B chunks into KV_tmp).
+    constexpr int Q_tmp_bytes = use_int8_kq ? (ncols*DKQp + 2*ncols*(DKQp/32) + 15) & ~15
+                                            : (ncols*DKQ*(int) sizeof(float) + 15) & ~15;
+    static_assert(!use_int8_kq || 4*nwarps <= Q_tmp_bytes, "Q_tmp too small for KQ_sum_combine");
+    __shared__ __align__(16) int8_t Q_tmp_raw[Q_tmp_bytes];
+    float * const Q_tmp = (float *) Q_tmp_raw;
+    __shared__ __align__(16) float KV_tmp[nbatch_fa * (nbatch_K + cpy_ne) + DVp-DV];
+    __shared__ __align__(16) float KQ[ncols * nbatch_fa];
     __align__(16) float2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
+#endif // FAST_FP16_AVAILABLE
+
+#ifndef FAST_FP16_AVAILABLE
+    // Q_tmp is a byte buffer holding either int8 Q (INT8 K.Q path) or FP32 Q; the main loop
+    // passes it as float*, the element type the rest of iter works with here.
+    using T_q_tmp = float;
+#else
+    using T_q_tmp = std::remove_all_extents_t<decltype(Q_tmp)>;
 #endif // FAST_FP16_AVAILABLE
 
     float KQ_max[cpw];
@@ -844,6 +1100,63 @@ static __global__ void flash_attn_tile(
 
     ggml_cuda_pdl_sync();
 
+    if constexpr (use_int8_kq) {
+    // Quantise Q straight from global: int8 + one scale per 32 elements, row stride DKQp.
+    // The attention scale is applied before quantisation. Four lanes cooperate per
+    // 32-element block like in flash_attn_tile_stage_K_q8; tail lanes write zeros, so the
+    // DKQp row padding is well-defined.
+    {
+        constexpr int DKQ32 = DKQp/32;
+        int8_t * const Q_q8 = (int8_t *) Q_tmp;
+        half    * const Q_d = (half *) (Q_q8 + ncols*DKQp);
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+
+#pragma unroll
+        for (int g = tid/4; g < ncols*DKQ32; g += nwarps*warp_size/4) {
+            const int jc = g / DKQ32;
+            const int b  = g % DKQ32;
+            const int j  = tid % 4; // 8-element slice within the block
+
+            float vals[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+            if (32*b + 8*j < DKQ) {
+                const float2 * src = Q_f2 + (jc % ncols2)*s02 + fastmodulo(col_Q_0 + jc/ncols2, ne01)*s01 + 16*b + 4*j;
+                __align__(16) float2 tmp_f2[4];
+                ggml_cuda_memcpy_1<16>(&tmp_f2[0], src);
+                ggml_cuda_memcpy_1<16>(&tmp_f2[2], src + 2);
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    vals[2*l + 0] = scale*tmp_f2[l].x;
+                    vals[2*l + 1] = scale*tmp_f2[l].y;
+                }
+            }
+
+            float amax = fabsf(vals[0]);
+#pragma unroll
+            for (int l = 1; l < 8; ++l) {
+                amax = fmaxf(amax, fabsf(vals[l]));
+            }
+            amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 1));
+            amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 2));
+
+            const float d = amax / 127.0f;
+
+            int words[2];
+            int8_t * q8 = (int8_t *) words;
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                q8[l] = d != 0.0f ? (int8_t) roundf(vals[l] / d) : (int8_t) 0;
+            }
+
+            *(int *) (Q_q8 + jc*DKQp + 32*b + 8*j)     = words[0];
+            *(int *) (Q_q8 + jc*DKQp + 32*b + 8*j + 4) = words[1];
+
+            if (j == 0) {
+                Q_d[jc*DKQ32 + b] = __float2half(d);
+            }
+        }
+    }
+    } else {
     // Load Q data, convert to FP16 if fast:
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
@@ -888,6 +1201,7 @@ static __global__ void flash_attn_tile(
             }
         }
     }
+    }
 
     __syncthreads();
 
@@ -900,14 +1214,14 @@ static __global__ void flash_attn_tile(
         while (k_VKQ_0 <= k_VKQ_max - nbatch_fa) {
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
-                (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+                ((T_q_tmp *) Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
                 stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
             k_VKQ_0 += gridDim.y*nbatch_fa;
         }
         if (k_VKQ_0 < k_VKQ_max) {
             constexpr bool oob_check = true;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
-                (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+                ((T_q_tmp *) Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
                 stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
         }
     } else {
@@ -915,7 +1229,7 @@ static __global__ void flash_attn_tile(
         for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
-                (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
+                ((T_q_tmp *) Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
                 stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
         }
     }
